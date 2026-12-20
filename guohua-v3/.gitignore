@@ -1,0 +1,17 @@
+node_modules/
+.env
+.env.*
+!.env.example
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/*.log
+data/*.pid
+uploads/*
+!uploads/.gitkeep
+!data/.gitkeep
+tests/smoke-output/
+npm-debug.log*
+
+data/
+uploads/

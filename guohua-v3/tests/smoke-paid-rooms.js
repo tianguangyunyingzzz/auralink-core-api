@@ -1,0 +1,64 @@
+const sharp=require('sharp');
+const {DatabaseSync}=require('node:sqlite');
+const base=process.env.TEST_BASE_URL||'http://localhost:3105';
+const suffix=Date.now().toString(36).slice(-6);
+async function request(path,{token,method='GET',body,cookie,raw=false,contentType}={}){
+  const buffer=Buffer.isBuffer(body);const response=await fetch(base+path,{method,headers:{...(body!==undefined?{'Content-Type':contentType||(buffer?'image/png':'application/json')}:{}),...(token?{Authorization:`Bearer ${token}`}:{}) ,...(cookie?{Cookie:cookie}:{})},body:body===undefined?undefined:buffer?body:JSON.stringify(body)});
+  if(raw)return {status:response.status,headers:response.headers,body:await response.arrayBuffer()};
+  const result=await response.json();return {status:response.status,data:result.data,message:result.message,headers:response.headers};
+}
+async function ok(path,options){const result=await request(path,options);if(result.status>=400)throw new Error(`${options?.method||'GET'} ${path}: ${result.status} ${result.message}`);return result;}
+async function createUser(prefix){const username=`${prefix}_${suffix}`;await ok('/api/user/register',{method:'POST',body:{username,password:'test123456',confirmPassword:'test123456'}});const login=await ok('/api/user/login',{method:'POST',body:{username,password:'test123456'}});return {id:login.data.user.id,token:login.data.token,cookie:login.headers.get('set-cookie')?.split(';')[0]};}
+(async()=>{
+  const admin=(await ok('/api/user/login',{method:'POST',body:{username:'admin',password:'admin123456'}})).data.token;
+  const expert=await createUser('expert');const guest=await createUser('guest');const outsider=await createUser('outsider');
+  const paidBody={name:'墨币山水研习室',description:'专家付费讨论测试',visibility:'public',entryPrice:1,memberLimit:10};
+  if((await request('/api/v2/rooms',{token:expert.token,method:'POST',body:paidBody})).status!==403)throw new Error('Unverified host could create paid room');
+  await ok(`/api/admin/users/${expert.id}/expert`,{token:admin,method:'PATCH',body:{verified:true}});
+  const room=(await ok('/api/v2/rooms',{token:expert.token,method:'POST',body:paidBody})).data;
+  const image=await sharp({create:{width:300,height:200,channels:3,background:'#d3c9ae'}}).png().toBuffer();
+  const asset=(await ok('/api/v2/artwork-assets',{token:expert.token,method:'POST',body:image,contentType:'image/png'})).data;
+  await ok(`/api/v2/rooms/${room.id}/artwork-sessions`,{token:expert.token,method:'POST',body:{assetId:asset.id,title:'测试作品'}});
+  const publicRoom=(await ok(`/api/v2/rooms/${room.id}`,{token:outsider.token})).data;if(publicRoom.currentSession)throw new Error('Unpaid user can see artwork metadata');
+  if((await request(asset.url,{raw:true})).status!==403)throw new Error('Direct artwork URL remains public');
+  const mediaPath=`/api/v2/rooms/${room.id}/artwork-assets/${asset.id}/file?variant=preview`;
+  if((await request(mediaPath,{raw:true,cookie:outsider.cookie})).status!==403)throw new Error('Outsider can load paid media');
+  if((await request(`/api/v2/rooms/${room.id}/join`,{token:guest.token,method:'POST',body:{}})).status!==409)throw new Error('Paid join needs price confirmation');
+  if((await request(`/api/v2/rooms/${room.id}/join`,{token:guest.token,method:'POST',body:{acceptPrice:true,expectedPrice:1}})).status!==409)throw new Error('Starter coins paid the room fee');
+  await ok('/api/coins/tasks/daily_login/claim',{token:guest.token,method:'POST',body:{}});
+  await ok(`/api/v2/rooms/${room.id}/join`,{token:guest.token,method:'POST',body:{acceptPrice:true,expectedPrice:1}});
+  await ok(`/api/v2/rooms/${room.id}/join`,{token:guest.token,method:'POST',body:{acceptPrice:true,expectedPrice:1}});
+  const paidWallet=(await ok('/api/coins/wallet',{token:guest.token})).data;if(paidWallet.balance!==10||paidWallet.roomSpendable!==0)throw new Error('Duplicate join or earned coin accounting failed');
+  if((await request(mediaPath,{raw:true,cookie:guest.cookie})).status!==200)throw new Error('Paying member cannot read paid media');
+  const income=(await ok('/api/coins/room-income',{token:expert.token})).data;if(income.pending!==1)throw new Error('Host pending income missing');
+  const removal=(await ok(`/api/v2/rooms/${room.id}/members/${guest.id}`,{token:expert.token,method:'DELETE',body:{}})).data;if(removal.refunded!==1)throw new Error('Removal did not refund');
+  const refunded=(await ok('/api/coins/wallet',{token:guest.token})).data;if(refunded.balance!==11)throw new Error('Payer refund balance incorrect');
+  if((await request(mediaPath,{raw:true,cookie:guest.cookie})).status!==403)throw new Error('Removed member still sees paid media');
+  await ok('/api/coins/tasks/daily_login/claim',{token:outsider.token,method:'POST',body:{}});
+  await ok(`/api/v2/rooms/${room.id}/join`,{token:outsider.token,method:'POST',body:{acceptPrice:true,expectedPrice:1}});
+  const databasePath=process.env.TEST_DB_PATH;if(!databasePath)throw new Error('TEST_DB_PATH is required for settlement test');
+  const database=new DatabaseSync(databasePath);database.prepare("UPDATE room_entry_payments SET settle_after='2000-01-01T00:00:00.000Z' WHERE room_id=? AND payer_id=? AND status='pending'").run(room.id,outsider.id);database.close();
+  const settledIncome=(await ok('/api/coins/room-income',{token:expert.token})).data;if(settledIncome.settled!==1)throw new Error('Seven-day payment did not settle');
+  const payments=(await ok('/api/admin/room-payments',{token:admin})).data.items;const payment=payments.find(item=>item.payerId===outsider.id&&item.roomId===room.id);
+  if(payment?.status!=='settled')throw new Error('Settled payment missing from admin list');
+  await ok(`/api/admin/room-payments/${payment.id}/refund`,{token:admin,method:'POST',body:{}});
+  if((await ok('/api/coins/wallet',{token:outsider.token})).data.balance!==11)throw new Error('Admin refund did not restore payer balance');
+  if((await ok('/api/coins/wallet',{token:expert.token})).data.balance!==10)throw new Error('Admin refund did not reverse recipient income');
+  if((await request(mediaPath,{raw:true,cookie:outsider.cookie})).status!==403)throw new Error('Admin-refunded member still sees paid media');
+  const spent=await createUser('spent');await ok('/api/coins/tasks/daily_login/claim',{token:spent.token,method:'POST',body:{}});
+  await ok(`/api/v2/rooms/${room.id}/join`,{token:spent.token,method:'POST',body:{acceptPrice:true,expectedPrice:1}});
+  const spentDatabase=new DatabaseSync(databasePath);spentDatabase.prepare("UPDATE room_entry_payments SET settle_after='2000-01-01T00:00:00.000Z' WHERE room_id=? AND payer_id=? AND status='pending'").run(room.id,spent.id);spentDatabase.close();
+  await ok('/api/coins/room-income',{token:expert.token});
+  const exhaustedDatabase=new DatabaseSync(databasePath);exhaustedDatabase.prepare('UPDATE coin_wallets SET balance=0 WHERE user_id=?').run(expert.id);exhaustedDatabase.close();
+  const spentPayment=(await ok('/api/admin/room-payments',{token:admin})).data.items.find(item=>item.payerId===spent.id&&item.roomId===room.id);
+  await ok(`/api/admin/room-payments/${spentPayment.id}/refund`,{token:admin,method:'POST',body:{}});
+  if((await ok('/api/coins/room-income',{token:expert.token})).data.refundDebt!==1)throw new Error('Spent host income did not create refundable debt');
+  const late=await createUser('late');await ok('/api/coins/tasks/daily_login/claim',{token:late.token,method:'POST',body:{}});
+  await ok(`/api/v2/rooms/${room.id}/join`,{token:late.token,method:'POST',body:{acceptPrice:true,expectedPrice:1}});
+  const lateDatabase=new DatabaseSync(databasePath);lateDatabase.prepare("UPDATE room_entry_payments SET settle_after='2000-01-01T00:00:00.000Z' WHERE room_id=? AND payer_id=? AND status='pending'").run(room.id,late.id);lateDatabase.close();
+  if((await ok('/api/coins/room-income',{token:expert.token})).data.refundDebt!==0)throw new Error('Future income did not offset refund debt');
+  const blocked=await createUser('blocked');await ok('/api/coins/tasks/daily_login/claim',{token:blocked.token,method:'POST',body:{}});
+  await ok(`/api/admin/users/${expert.id}/expert`,{token:admin,method:'PATCH',body:{verified:false}});
+  if((await request(`/api/v2/rooms/${room.id}/join`,{token:blocked.token,method:'POST',body:{acceptPrice:true,expectedPrice:1}})).status!==409)throw new Error('Revoked expert still charges new users');
+  console.log(JSON.stringify({ok:true,roomId:room.id,refunded:removal.refunded,guestBalance:refunded.balance,settled:1,adminRefunded:1,refundDebtOffset:true},null,2));
+})().catch(error=>{console.error(error);process.exitCode=1;});

@@ -1,0 +1,33 @@
+{
+  "name": "guohua-community-3",
+  "version": "3.0.0",
+  "private": true,
+  "description": "中国画助手与国画社区融合本地应用",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node tests/run-isolated.mjs",
+    "check": "node tests/check-syntax.js",
+    "test:integration": "node tests/smoke-assistant-community.js",
+    "test:growth": "node tests/smoke-growth-loop.js",
+    "test:phase-two": "node tests/smoke-phase-two.js",
+    "test:visual-review": "node tests/smoke-visual-review.js",
+    "test:room-auth": "node tests/smoke-room-auth.js",
+    "test:assistant-config": "node tests/smoke-assistant-config.js",
+    "seed:ai-community": "node seed-ai-community.js",
+    "seed:ai-experts": "node seed-ai-expert-community.js",
+    "seed:ai-social": "node seed-ai-social.js",
+    "test:coins": "node tests/smoke-coins.js",
+    "test:quotes": "node tests/smoke-quotes.js",
+    "test:paid-rooms": "node tests/smoke-paid-rooms.js",
+    "test:share": "node tests/smoke-share.js",
+    "test:voice": "node tests/smoke-voice.js",
+    "test:exhibition": "node tests/smoke-exhibition.js"
+  },
+  "dependencies": {
+    "sharp": "^0.34.3",
+    "ws": "^8.18.3"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}
